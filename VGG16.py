@@ -12,13 +12,11 @@ import os
 import gc
 import numpy as np
 import matplotlib
-matplotlib.use('Agg')  # ใช้ backend แบบไม่มีหน้าต่าง GUI เหมาะสำหรับ server หรือ script
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import tensorflow as tf
 from PIL import ImageFile
 
-# ✅ แก้ปัญหา OSError เมื่อไฟล์ภาพถูกตัดทอน (truncated)
-# บางครั้งไฟล์ภาพที่โหลดมาไม่สมบูรณ์ ตัวเลือกนี้บอกให้ PIL อ่านต่อแม้ข้อมูลไม่ครบ
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 from tensorflow.keras.preprocessing.image import ImageDataGenerator # type: ignore
@@ -31,20 +29,10 @@ from sklearn.metrics import classification_report, confusion_matrix
 import seaborn as sns
 
 
-# ==============================================================
-# 🌱 ตั้งค่า Random Seed — เพื่อให้ผลลัพธ์ reproducible
-# ทำให้ทุกครั้งที่รันโค้ดใหม่ได้ผลเหมือนเดิม
-# เหมาะสำหรับงานวิจัยที่ต้องการความสม่ำเสมอ
-# ==============================================================
 tf.random.set_seed(42)
 np.random.seed(42)
 
 
-# ==============================================================
-# 🔍 ตรวจสอบและตั้งค่า GPU
-# set_memory_growth = True → ให้ TensorFlow จอง VRAM แบบค่อยๆ เพิ่ม
-# แทนที่จะจองทั้งหมดตั้งแต่ต้น ป้องกัน OOM Error บนเครื่องที่มี VRAM จำกัด
-# ==============================================================
 print("=" * 55)
 print("🔍 ตรวจสอบ GPU...")
 
@@ -63,16 +51,8 @@ print(f"🔧 Built with CUDA: {tf.test.is_built_with_cuda()}")
 print("=" * 55)
 
 
-# ==============================================================
-# ⚙️ ตั้งค่าหลักของโปรเจกต์
-# DATA_ROOT  → โฟลเดอร์ที่เก็บข้อมูลภาพแบ่ง fold ไว้แล้ว
-# MODEL_TYPE → ชื่อโมเดลที่ใช้ (ใช้ตั้งชื่อโฟลเดอร์ผลลัพธ์)
-# IMG_SIZE   → ขนาดภาพที่ VGG16 ต้องการ (224×224 px)
-# EPOCHS     → จำนวนรอบสูงสุดในการเทรน (EarlyStopping อาจหยุดก่อน)
-# NUM_CLASSES→ จำนวนคลาส (ประเภทมะม่วง) ที่ต้องจำแนก
-# BATCH_SIZE → จำนวนภาพต่อ batch (ลดเป็น 16 ถ้า VRAM < 6GB)
-# ==============================================================
-DATA_ROOT   = r"C:\imagemango\CrossValidation_Result"
+# DATA_ROOT   = r"E:\CrossValidation_Result"
+DATA_ROOT = "/mnt/e/CrossValidation_Result"
 MODEL_TYPE  = "VGG16"
 IMG_SIZE    = (224, 224)
 EPOCHS      = 10
@@ -80,11 +60,6 @@ NUM_CLASSES = 7
 BATCH_SIZE  = 32
 
 
-# ==============================================================
-# 📁 สร้างโฟลเดอร์เก็บผลลัพธ์บน Desktop ของ Windows
-# ใช้ USERPROFILE แทน os.popen เพราะอ่านตรงจาก environment variable
-# ซึ่งเสถียรและรวดเร็วกว่า ไม่ต้องพึ่ง shell command
-# ==============================================================
 WINDOWS_USER_PROFILE = os.environ.get("USERPROFILE", os.path.expanduser("~"))
 OUTPUT_DIR = os.path.join(WINDOWS_USER_PROFILE, "Desktop", f"MangoDB_Results_{MODEL_TYPE}")
 
@@ -95,25 +70,12 @@ print(f"\n📁 Output: {OUTPUT_DIR}")
 print(f"⚙️  IMG_SIZE={IMG_SIZE} | EPOCHS={EPOCHS} | BATCH_SIZE={BATCH_SIZE}\n")
 
 
-# ==============================================================
-# 🏗️ ฟังก์ชันสร้างโมเดล VGG16
-# - K.clear_session() + gc.collect() → ล้าง memory ก่อนสร้างโมเดลใหม่
-#   ป้องกัน memory leak ระหว่าง fold
-# - weights='imagenet' → ใช้ weight ที่ pre-train มาจาก ImageNet
-#   ทำให้โมเดลเข้าใจ feature พื้นฐาน (ขอบ, พื้นผิว, รูปทรง) ได้ทันที
-# - include_top=False → ตัด fully-connected layer เดิมออก
-#   เพื่อใส่ layer ของเราแทน ให้เหมาะกับ NUM_CLASSES ของเรา
-# ==============================================================
 def build_model(num_classes):
     K.clear_session()
     gc.collect()
 
     base_model = VGG16(weights='imagenet', include_top=False, input_shape=(224, 224, 3))
 
-    # ✅ Partial Fine-tuning: Freeze เฉพาะ layer ต้นๆ ของ VGG16
-    # layer ต้นๆ เรียนรู้ feature ทั่วไป (ขอบ, สี) → freeze ได้เลย
-    # layer ปลายๆ เรียนรู้ feature เฉพาะทาง → ให้ปรับตามข้อมูลมังคุดของเรา
-    # [:-8] = freeze ทุก layer ยกเว้น 8 layer สุดท้าย
     for layer in base_model.layers[:-8]:
         layer.trainable = False
     for layer in base_model.layers[-8:]:
@@ -121,30 +83,36 @@ def build_model(num_classes):
 
     model = models.Sequential([
         base_model,
-        # GlobalAveragePooling2D → ลด feature map เป็น vector เดียว
-        # ช่วยลด parameter และป้องกัน overfitting ได้ดีกว่า Flatten
         layers.GlobalAveragePooling2D(),
-        # Dense 256 → เรียนรู้ pattern เฉพาะของข้อมูลมังคุด
         layers.Dense(256, activation='relu'),
-        # Dropout 0.5 → ปิด neuron 50% แบบสุ่มระหว่างเทรน ป้องกัน overfitting
         layers.Dropout(0.5),
-        # Dense สุดท้าย → จำนวน node = จำนวนคลาส, softmax ให้ผลเป็นความน่าจะเป็น
         layers.Dense(num_classes, activation='softmax')
     ])
 
     model.compile(
-        optimizer='adam',                   # Adam: optimizer ที่ปรับ learning rate อัตโนมัติ
-        loss='categorical_crossentropy',    # loss function สำหรับ classification หลายคลาส
+        optimizer='adam',
+        loss='categorical_crossentropy',
         metrics=['accuracy']
     )
     return model
 
 
 # ==============================================================
-# 🔄 วนลูปเทรน 5-Fold Cross Validation
-# แต่ละ fold ใช้ข้อมูลชุดต่างกันเป็น test set
-# ทำให้ประเมินโมเดลได้ครอบคลุมกว่า train/test split ธรรมดา
+# 🔧 Custom Callback: เปลี่ยน key ใน history จาก val_ → test_
+#    ทำให้ ModelCheckpoint และ EarlyStopping ใช้ชื่อ test_accuracy
+#    และ test_loss ได้โดยตรง แทนที่จะเป็น val_accuracy / val_loss
 # ==============================================================
+class RenameValToTest(tf.keras.callbacks.Callback):
+    def on_epoch_end(self, epoch, logs=None):
+        if logs is None:
+            return
+        # คัดลอก key ที่ขึ้นต้นด้วย val_ แล้วสร้าง key ใหม่ที่ขึ้นต้นด้วย test_
+        keys_to_rename = [k for k in list(logs.keys()) if k.startswith("val_")]
+        for key in keys_to_rename:
+            new_key = "test_" + key[4:]   # ตัด "val_" (4 ตัว) แล้วใส่ "test_" แทน
+            logs[new_key] = logs.pop(key)
+
+
 all_fold_results = []
 
 for fold in range(1, 6):
@@ -155,15 +123,6 @@ for fold in range(1, 6):
     train_dir = os.path.join(DATA_ROOT, f"fold_{fold}", "train")
     test_dir  = os.path.join(DATA_ROOT, f"fold_{fold}", "test")
 
-    # ----------------------------------------------------------
-    # 📦 Data Generator — โหลดและ Augment ภาพ
-    # train_datagen: เพิ่มความหลากหลายของภาพ (augmentation)
-    #   - rescale     → normalize pixel จาก [0,255] → [0,1]
-    #   - rotation    → หมุนภาพสุ่มไม่เกิน 15 องศา
-    #   - width/height shift → เลื่อนภาพสุ่มในแนวนอน/แนวตั้ง
-    #   - horizontal_flip → กลับภาพซ้าย-ขวา
-    # test_datagen: rescale อย่างเดียว ไม่ augment เพราะเป็นชุดทดสอบ
-    # ----------------------------------------------------------
     train_datagen = ImageDataGenerator(
         rescale=1./255,
         rotation_range=15,
@@ -180,12 +139,9 @@ for fold in range(1, 6):
     test_gen = test_datagen.flow_from_directory(
         test_dir, target_size=IMG_SIZE,
         batch_size=BATCH_SIZE, class_mode='categorical',
-        shuffle=False   # ❗ ต้องไม่ shuffle เพื่อให้ลำดับ prediction ตรงกับ true label
+        shuffle=False
     )
 
-    # ----------------------------------------------------------
-    # 📊 แสดงสถิติข้อมูลแต่ละ Fold
-    # ----------------------------------------------------------
     class_names   = list(train_gen.class_indices.keys())
     class_indices = train_gen.class_indices
 
@@ -212,68 +168,49 @@ for fold in range(1, 6):
     print(f"  Batch    : {BATCH_SIZE} → Train {len(train_gen)} steps | Test {len(test_gen)} steps")
     print(f"{'─'*55}\n")
 
-    # ----------------------------------------------------------
-    # 🏗️ สร้างโมเดลใหม่ทุก Fold
-    # ----------------------------------------------------------
     model = build_model(NUM_CLASSES)
 
-    # ----------------------------------------------------------
-    # 📋 Callbacks — ควบคุมการเทรน
-    # ModelCheckpoint  → บันทึก model ที่ val_accuracy ดีที่สุดเท่านั้น
-    # EarlyStopping    → หยุดเทรนถ้า val_accuracy ไม่ดีขึ้นใน 7 epoch
-    #                    restore_best_weights=True → โหลด weight ที่ดีที่สุดกลับมา
-    # ReduceLROnPlateau→ ลด learning rate ลงครึ่งหนึ่งถ้า val_loss ไม่ลดใน 3 epoch
-    #                    ช่วยให้โมเดล converge ได้ละเอียดขึ้น
-    # TerminateOnNaN   → หยุดทันทีถ้า loss กลายเป็น NaN (เกิดจาก numerical instability)
-    # ----------------------------------------------------------
     model_save_path = os.path.join(OUTPUT_DIR, "models", f"model_fold_{fold}_best.keras")
     callbacks = [
-        ModelCheckpoint(model_save_path, monitor='val_accuracy',
+        RenameValToTest(),                                              # ✅ ต้องอยู่อันดับแรก
+        ModelCheckpoint(model_save_path, monitor='test_accuracy',      # ✅ test_accuracy
                         save_best_only=True, verbose=1),
-        EarlyStopping(monitor='val_accuracy', patience=7,
+        EarlyStopping(monitor='test_accuracy', patience=7,             # ✅ test_accuracy
                       restore_best_weights=True, verbose=1),
-        ReduceLROnPlateau(monitor='val_loss', factor=0.5,
+        ReduceLROnPlateau(monitor='test_loss', factor=0.5,             # ✅ test_loss
                           patience=3, min_lr=1e-6, verbose=1),
         TerminateOnNaN(),
     ]
 
-    # ----------------------------------------------------------
-    # 🏋️ เทรนโมเดล
-    # ----------------------------------------------------------
     history = model.fit(
         train_gen, epochs=EPOCHS,
         validation_data=test_gen,
         callbacks=callbacks, verbose=1
     )
 
-    # ----------------------------------------------------------
-    # 📈 บันทึกกราฟ Accuracy & Loss
-    # ดูได้ว่าโมเดล overfit หรือ underfit หรือไม่
-    # ----------------------------------------------------------
+    # ดึง key จาก history — หลัง RenameValToTest จะเป็น test_accuracy, test_loss
+    acc_key  = 'test_accuracy' if 'test_accuracy' in history.history else 'val_accuracy'
+    loss_key = 'test_loss'     if 'test_loss'     in history.history else 'val_loss'
+
     plt.figure(figsize=(12, 4))
     plt.subplot(1, 2, 1)
     plt.plot(history.history['accuracy'], label='Train')
-    plt.plot(history.history['val_accuracy'], label='Val')
-    plt.title(f'Fold {fold} — Accuracy')
+    plt.plot(history.history[acc_key],    label='Test')
+    plt.title(f'Fold {fold} — Accuracy (Train vs Test)')
     plt.xlabel('Epoch'); plt.ylabel('Accuracy'); plt.legend()
 
     plt.subplot(1, 2, 2)
-    plt.plot(history.history['loss'], label='Train')
-    plt.plot(history.history['val_loss'], label='Val')
-    plt.title(f'Fold {fold} — Loss')
+    plt.plot(history.history['loss'],     label='Train')
+    plt.plot(history.history[loss_key],   label='Test')
+    plt.title(f'Fold {fold} — Loss (Train vs Test)')
     plt.xlabel('Epoch'); plt.ylabel('Loss'); plt.legend()
 
     plt.tight_layout()
     plt.savefig(os.path.join(OUTPUT_DIR, "graphs", f"graph_fold_{fold}.png"), dpi=150)
     plt.close('all')
 
-    # ----------------------------------------------------------
-    # 🔲 Confusion Matrix
-    # แสดงว่าโมเดลจำแนกถูก/ผิดคลาสไหนบ้าง
-    # แนวทแยง = ทำนายถูก | นอกแนวทแยง = ทำนายผิด
-    # ----------------------------------------------------------
     preds        = model.predict(test_gen, verbose=0)
-    pred_classes = np.argmax(preds, axis=1)  # เลือก class ที่มี probability สูงสุด
+    pred_classes = np.argmax(preds, axis=1)
     true_classes = test_gen.classes
 
     cm = confusion_matrix(true_classes, pred_classes)
@@ -286,39 +223,20 @@ for fold in range(1, 6):
     plt.savefig(os.path.join(OUTPUT_DIR, "confusion_matrix", f"cm_fold_{fold}.png"), dpi=150)
     plt.close('all')
 
-    # ----------------------------------------------------------
-    # 📄 Classification Report
-    # แสดง Precision, Recall, F1-score แต่ละคลาส
-    # ช่วยวิเคราะห์ว่าคลาสไหนโมเดลยังทำได้ไม่ดี
-    # ----------------------------------------------------------
     report = classification_report(true_classes, pred_classes, target_names=class_names)
     with open(os.path.join(OUTPUT_DIR, "reports", f"report_fold_{fold}.txt"), "w", encoding="utf-8") as f:
         f.write(f"=== Classification Report — Fold {fold} ===\n\n{report}")
 
-    best_val_acc = max(history.history['val_accuracy'])
-    all_fold_results.append(best_val_acc)
-    print(f"✅ Fold {fold} Best Val Accuracy: {best_val_acc:.4f}")
+    best_test_acc = max(history.history[acc_key])
+    all_fold_results.append(best_test_acc)
+    print(f"✅ Fold {fold} Best Test Accuracy: {best_test_acc:.4f}")
 
-    # ----------------------------------------------------------
-    # 🧹 ล้าง Memory หลังแต่ละ Fold
-    # del → ลบตัวแปรออกจาก Python
-    # gc.collect() → บังคับ garbage collector เก็บ memory คืน
-    # K.clear_session() → ล้าง TensorFlow graph และ session
-    # ❌ ลบ tf.compat.v1.reset_default_graph() ออกแล้ว
-    #    เพราะใน TF2 ไม่มี default graph แบบ TF1
-    #    K.clear_session() ทำหน้าที่นี้แทนครบถ้วนแล้ว
-    # ----------------------------------------------------------
     del model, history, train_gen, test_gen
     gc.collect()
     K.clear_session()
     print(f"🧹 ล้าง Memory Fold {fold} เรียบร้อย")
 
 
-# ==============================================================
-# 📋 สรุปผลรวม 5-Fold Cross Validation
-# ✅ เพิ่มการ guard กรณี all_fold_results ว่างเปล่า
-#    ป้องกัน crash ถ้าทุก Fold เกิด error ระหว่างเทรน
-# ==============================================================
 summary_path = os.path.join(OUTPUT_DIR, "summary.txt")
 
 if all_fold_results:
@@ -332,17 +250,16 @@ if all_fold_results:
         f.write(f"IMG Size   : {IMG_SIZE[0]}x{IMG_SIZE[1]}\n")
         f.write(f"GPU        : {gpus[0].name if gpus else 'CPU only'}\n\n")
         for i, acc in enumerate(all_fold_results, 1):
-            f.write(f"Fold {i}: Best Val Accuracy = {acc:.4f}\n")
+            f.write(f"Fold {i}: Best Test Accuracy = {acc:.4f}\n")
         f.write(f"\nMean Accuracy : {mean_acc:.4f}\n")
         f.write(f"Std  Accuracy : {std_acc:.4f}\n")
 
     print(f"\n{'='*55}")
     print(f"✅ เสร็จครบ {len(all_fold_results)} Fold!")
     print(f"📁 ผลลัพธ์: {OUTPUT_DIR}")
-    print(f"📈 Mean Val Accuracy: {mean_acc:.4f} ± {std_acc:.4f}")
+    print(f"📈 Mean Test Accuracy: {mean_acc:.4f} ± {std_acc:.4f}")
     print(f"{'='*55}")
 else:
-    # ✅ กรณีที่ทุก Fold fail → แจ้งเตือนแทนที่จะ crash
     print(f"\n{'='*55}")
     print("⚠️  ไม่มีผลลัพธ์ — ทุก Fold อาจ fail ระหว่างเทรน")
     print("    กรุณาตรวจสอบ path ข้อมูลและ error log ด้านบน")
